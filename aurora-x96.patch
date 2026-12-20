@@ -1,0 +1,166 @@
+diff --git a/app/src/main/java/com/cherret/zaprett/byedpi/ByeDpiVpnService.kt b/app/src/main/java/com/cherret/zaprett/byedpi/ByeDpiVpnService.kt
+index 3333b88..cf48014 100644
+--- a/app/src/main/java/com/cherret/zaprett/byedpi/ByeDpiVpnService.kt
++++ b/app/src/main/java/com/cherret/zaprett/byedpi/ByeDpiVpnService.kt
+@@ -11,6 +11,7 @@ import android.net.VpnService
+ import android.os.Build
+ import android.os.ParcelFileDescriptor
+ import android.util.Log
++import android.widget.Toast
+ import androidx.core.app.NotificationCompat
+ import com.cherret.zaprett.MainActivity
+ import com.cherret.zaprett.R
+@@ -109,14 +110,36 @@ class ByeDpiVpnService : VpnService() {
+     }
+ 
+     private fun setupProxy() {
+-        try {
+-            startSocksProxy()
+-            startByeDpi()
+-            status = ServiceStatus.Connected
+-        } catch (e: Exception) {
+-            Log.e("proxy", "Failed to start")
+-            status = ServiceStatus.Failed
+-            stopSelf()
++        // Native libraries and tunnel setup can fail on vendor Android builds.
++        // Run startup off the main thread and catch JNI/linker errors explicitly,
++        // so an ABI/library problem is logged instead of crashing the app process.
++        CoroutineScope(Dispatchers.IO).launch {
++            try {
++                startSocksProxy()
++                startByeDpi()
++                status = ServiceStatus.Connected
++                Log.i("ZaprettVPN", "VPN proxy started; ABI=${Build.SUPPORTED_ABIS.joinToString()}")
++            } catch (e: LinkageError) {
++                Log.e("ZaprettVPN", "Native library/JNI failure; ABI=${Build.SUPPORTED_ABIS.joinToString()}", e)
++                status = ServiceStatus.Failed
++                vpnInterface?.close()
++                vpnInterface = null
++                withContext(Dispatchers.Main) {
++                    Toast.makeText(this@ByeDpiVpnService, "VPN не запустился: ${e.javaClass.simpleName}: ${e.message}", Toast.LENGTH_LONG).show()
++                    stopForeground(STOP_FOREGROUND_REMOVE)
++                    stopSelf()
++                }
++            } catch (e: Exception) {
++                Log.e("ZaprettVPN", "VPN startup failed; ABI=${Build.SUPPORTED_ABIS.joinToString()}", e)
++                status = ServiceStatus.Failed
++                vpnInterface?.close()
++                vpnInterface = null
++                withContext(Dispatchers.Main) {
++                    Toast.makeText(this@ByeDpiVpnService, "VPN не запустился: ${e.javaClass.simpleName}: ${e.message}", Toast.LENGTH_LONG).show()
++                    stopForeground(STOP_FOREGROUND_REMOVE)
++                    stopSelf()
++                }
++            }
+         }
+     }
+ 
+@@ -159,6 +182,7 @@ class ByeDpiVpnService : VpnService() {
+         }
+         Log.d("builder", builder.toString())
+         vpnInterface = builder.establish()
++            ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
+         val tun2socksConfig = """
+         | misc:
+         |   task-stack-size: 81920
+@@ -172,9 +196,9 @@ class ByeDpiVpnService : VpnService() {
+             writeText(tun2socksConfig)
+             deleteOnExit()
+         }
+-        vpnInterface?.fd?.let { fd ->
+-            TProxyService.TProxyStartService(configPath.absolutePath, fd)
+-        }
++        val fd = vpnInterface?.fd
++            ?: throw IllegalStateException("VPN file descriptor is unavailable")
++        TProxyService.TProxyStartService(configPath.absolutePath, fd)
+     }
+ 
+     private fun stopProxy() {
+@@ -189,26 +213,24 @@ class ByeDpiVpnService : VpnService() {
+         }
+     }
+ 
+-    private fun startByeDpi() {
+-        val socksIp = sharedPreferences.getString("ip", "127.0.0.1")?: "127.0.0.1"
+-        val socksPort = sharedPreferences.getString("port", "1080")?: "1080"
++    private suspend fun startByeDpi() {
++        val socksIp = sharedPreferences.getString("ip", "127.0.0.1") ?: "127.0.0.1"
++        val socksPort = sharedPreferences.getString("port", "1080") ?: "1080"
+         val listSet = if (getHostListMode(sharedPreferences) == ListType.whitelist) getActiveLists(sharedPreferences) else getActiveExcludeLists(sharedPreferences)
+         val ipsetSet = if (getHostListMode(sharedPreferences) == ListType.whitelist) getActiveIpsets(sharedPreferences) else getActiveExcludeIpsets(sharedPreferences)
+-        CoroutineScope(Dispatchers.IO).launch {
+-            val args = parseArgs(
+-                socksIp,
+-                socksPort,
+-                getActiveByeDPIStrategyContent(sharedPreferences),
+-                prepareList(listSet.map { it.file }.toTypedArray()),
+-                prepareIpset(ipsetSet.map { it.file }.toTypedArray()),
+-                sharedPreferences)
+-            val result = NativeBridge().jniStartProxy(args)
+-            if (result < 0) {
+-                Log.d("proxy","Failed to start byedpi proxy")
+-            } else {
+-                Log.d("proxy", "Byedpi proxy started successfully")
+-            }
++        val args = parseArgs(
++            socksIp,
++            socksPort,
++            getActiveByeDPIStrategyContent(sharedPreferences),
++            prepareList(listSet.map { it.file }.toTypedArray()),
++            prepareIpset(ipsetSet.map { it.file }.toTypedArray()),
++            sharedPreferences
++        )
++        val result = NativeBridge().jniStartProxy(args)
++        if (result < 0) {
++            throw IllegalStateException("ByeDPI native proxy returned error code $result")
+         }
++        Log.i("ZaprettVPN", "ByeDPI native proxy started successfully")
+     }
+     private suspend fun prepareList(actlists: Array<String>): String {
+         if (actlists.isNotEmpty()) {
+diff --git a/app/src/main/java/com/cherret/zaprett/ui/screen/HomeScreen.kt b/app/src/main/java/com/cherret/zaprett/ui/screen/HomeScreen.kt
+index 8984731..ecfb736 100644
+--- a/app/src/main/java/com/cherret/zaprett/ui/screen/HomeScreen.kt
++++ b/app/src/main/java/com/cherret/zaprett/ui/screen/HomeScreen.kt
+@@ -111,7 +111,17 @@ fun HomeScreen(viewModel: HomeViewModel = viewModel(), vpnLauncher: ActivityResu
+         if (requestVpnPermission) {
+             val intent = VpnService.prepare(context)
+             if (intent != null) {
+-                vpnLauncher.launch(intent)
++                try {
++                    vpnLauncher.launch(intent)
++                } catch (e: android.content.ActivityNotFoundException) {
++                    android.util.Log.e("ZaprettVPN", "VPN consent activity is unavailable", e)
++                    Toast.makeText(context, "Система не предоставляет окно разрешения VPN: ${e.message}", Toast.LENGTH_LONG).show()
++                    viewModel.clearVpnPermissionRequest()
++                } catch (e: SecurityException) {
++                    android.util.Log.e("ZaprettVPN", "System rejected VPN consent request", e)
++                    Toast.makeText(context, "Система заблокировала запрос VPN: ${e.message}", Toast.LENGTH_LONG).show()
++                    viewModel.clearVpnPermissionRequest()
++                }
+             } else {
+                 viewModel.startVpn()
+                 viewModel.clearVpnPermissionRequest()
+diff --git a/app/src/main/java/com/cherret/zaprett/ui/screen/StrategySelectionScreen.kt b/app/src/main/java/com/cherret/zaprett/ui/screen/StrategySelectionScreen.kt
+index bd457ec..0c9ba13 100644
+--- a/app/src/main/java/com/cherret/zaprett/ui/screen/StrategySelectionScreen.kt
++++ b/app/src/main/java/com/cherret/zaprett/ui/screen/StrategySelectionScreen.kt
+@@ -78,7 +78,17 @@ fun StrategySelectionScreen(navController: NavController, vpnLauncher: ActivityR
+         if (requestVpnPermission) {
+             val intent = VpnService.prepare(context)
+             if (intent != null) {
+-                vpnLauncher.launch(intent)
++                try {
++                    vpnLauncher.launch(intent)
++                } catch (e: android.content.ActivityNotFoundException) {
++                    android.util.Log.e("ZaprettVPN", "VPN consent activity is unavailable", e)
++                    Toast.makeText(context, "Система не предоставляет окно разрешения VPN: ${e.message}", Toast.LENGTH_LONG).show()
++                    viewModel.clearVpnPermissionRequest()
++                } catch (e: SecurityException) {
++                    android.util.Log.e("ZaprettVPN", "System rejected VPN consent request", e)
++                    Toast.makeText(context, "Система заблокировала запрос VPN: ${e.message}", Toast.LENGTH_LONG).show()
++                    viewModel.clearVpnPermissionRequest()
++                }
+             } else {
+                 viewModel.startVpn()
+                 viewModel.clearVpnPermissionRequest()
