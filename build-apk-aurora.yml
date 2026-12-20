@@ -1,0 +1,52 @@
+name: Build Zaprett Aurora diagnostic APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-apk.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK and CMake
+        run: sdkmanager "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Install Rust
+        run: |
+          rustup default stable
+          rustup target add armv7-linux-androideabi aarch64-linux-android i686-linux-android x86_64-linux-android
+          cargo install cargo-ndk --locked
+
+      - name: Apply Aurora OS diagnostic patch
+        run: |
+          test -f aurora-x96.patch
+          git apply --check aurora-x96.patch
+          git apply aurora-x96.patch
+
+      - name: Build patched APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload patched APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: zaprett-aurora-diagnostic-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
